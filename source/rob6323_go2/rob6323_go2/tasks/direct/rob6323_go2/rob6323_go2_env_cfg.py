@@ -74,6 +74,35 @@ class Rob6323Go2EnvCfg(DirectRLEnvCfg):
     Kd = 0.5   # Derivative gain
     torque_limits = 100.0  # Max torque
 
+    # =============================================================================
+    # BONUS TASK: Actuator Friction Model with Randomization
+    # =============================================================================
+    # These parameters implement a simple actuator friction/viscous model that combines
+    # static (stiction) and viscous friction. The friction torque is subtracted from
+    # the PD controller output to simulate realistic actuator dynamics.
+    # 
+    # Friction model: τ_friction = τ_stiction + τ_viscous
+    #   τ_stiction = F_s · tanh(q̇ / 0.1)
+    #   τ_viscous = μ_v · q̇
+    #   τ_PD ← τ_PD - τ_friction
+    #
+    # Randomization ranges (sampled per episode during reset):
+    #   μ_v^ε ~ U(0.0, 0.3)  - Viscous friction coefficient
+    #   F_s^ε ~ U(0.0, 2.5)  - Static friction (stiction) coefficient
+    # =============================================================================
+    
+    # Viscous friction coefficient randomization range
+    friction_viscous_min = 0.0  # Minimum viscous friction coefficient (μ_v)
+    friction_viscous_max = 0.3  # Maximum viscous friction coefficient (μ_v)
+    
+    # Static friction (stiction) coefficient randomization range
+    friction_static_min = 0.0   # Minimum static friction coefficient (F_s)
+    friction_static_max = 2.5   # Maximum static friction coefficient (F_s)
+    
+    # Velocity scaling factor for tanh function in stiction model
+    # Controls the transition sharpness from static to kinetic friction
+    friction_velocity_scale = 0.1  # Fixed at 0.1 as per specification
+
     # scene
     scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=4096, env_spacing=4.0, replicate_physics=True)
     contact_sensor: ContactSensorCfg = ContactSensorCfg(

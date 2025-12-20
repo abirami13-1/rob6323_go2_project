@@ -58,6 +58,37 @@ class Rob6323Go2Env(DirectRLEnv):
         # Desired joint positions (for PD controller)
         self.desired_joint_pos = torch.zeros(self.num_envs, 12, device=self.device)
 
+        # =============================================================================
+        # BONUS TASK: Actuator Friction Model Parameters
+        # =============================================================================
+        # Initialize friction parameters that will be randomized per episode.
+        # These parameters model realistic actuator dynamics by simulating both
+        # static (stiction) and viscous friction that resists joint motion.
+        #
+        # The friction model combines:
+        # 1. Static friction (stiction): F_s · tanh(q̇ / 0.1)
+        #    - Models the "sticky" behavior when joints start moving
+        #    - Uses tanh for smooth transition from static to kinetic friction
+        #
+        # 2. Viscous friction: μ_v · q̇
+        #    - Models velocity-dependent resistance (like damping)
+        #    - Linearly proportional to joint velocity
+        #
+        # These coefficients will be randomized during each episode reset to create
+        # a more robust policy that can handle varying actuator dynamics.
+        # =============================================================================
+        
+        # Viscous friction coefficient (μ_v) for each joint
+        # Shape: (num_envs, 12) - one coefficient per joint per environment
+        self.friction_viscous = torch.zeros(self.num_envs, 12, device=self.device)
+        
+        # Static friction coefficient (F_s) for each joint
+        # Shape: (num_envs, 12) - one coefficient per joint per environment
+        self.friction_static = torch.zeros(self.num_envs, 12, device=self.device)
+        
+        # Velocity scaling factor for tanh function (fixed at 0.1)
+        self.friction_velocity_scale = cfg.friction_velocity_scale
+
         # Logging - Updated to include all new rewards (Parts 1, 4, 5, 6)
         self._episode_sums = {
             key: torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
@@ -127,21 +158,58 @@ class Rob6323Go2Env(DirectRLEnv):
         )
 
     def _apply_action(self) -> None:
-        # Part 2: Compute PD torques manually
-        torques = torch.clip(
-            (
-                self.Kp * (
-                    self.desired_joint_pos 
-                    - self.robot.data.joint_pos 
-                )
-                - self.Kd * self.robot.data.joint_vel
-            ),
+        # =============================================================================
+        # BONUS TASK: Apply Actuator Friction Model
+        # =============================================================================
+        # This method now implements the complete actuator friction model that combines
+        # static (stiction) and viscous friction. The friction torque is computed and
+        # subtracted from the PD controller output before applying to the robot.
+        #
+        # Algorithm:
+        # 1. Compute PD control torque: τ_PD = Kp·(q_des - q) - Kd·q̇
+        # 2. Compute stiction torque: τ_stiction = F_s · tanh(q̇ / 0.1)
+        # 3. Compute viscous torque: τ_viscous = μ_v · q̇
+        # 4. Total friction: τ_friction = τ_stiction + τ_viscous
+        # 5. Final torque: τ_final = τ_PD - τ_friction
+        # 6. Clip to torque limits and apply to robot
+        #
+        # This forces the policy to learn to overcome internal joint resistance,
+        # significantly narrowing the sim-to-real gap and improving real-world deployment.
+        # =============================================================================
+        
+        # Step 1: Compute base PD control torques
+        torques_pd = (
+            self.Kp * (self.desired_joint_pos - self.robot.data.joint_pos)
+            - self.Kd * self.robot.data.joint_vel
+        )
+        
+        # Step 2: Compute static friction (stiction) component
+        # Uses tanh to create a smooth transition from static to kinetic friction
+        # The division by friction_velocity_scale (0.1) controls transition sharpness
+        tau_stiction = self.friction_static * torch.tanh(
+            self.robot.data.joint_vel / self.friction_velocity_scale
+        )
+        
+        # Step 3: Compute viscous friction component
+        # Linearly proportional to joint velocity (like damping)
+        tau_viscous = self.friction_viscous * self.robot.data.joint_vel
+        
+        # Step 4: Combine friction components
+        tau_friction = tau_stiction + tau_viscous
+        
+        # Step 5: Subtract friction from PD torques
+        # This simulates the motor having to overcome internal resistance
+        torques_final = torques_pd - tau_friction
+        
+        # Step 6: Clip to actuator torque limits and apply
+        torques_clipped = torch.clip(
+            torques_final,
             -self.torque_limits,
             self.torque_limits,
         )
         
-        # Apply torques to the robot
-        self.robot.set_joint_effort_target(torques)
+        # Apply the final torques to the robot
+        self.robot.set_joint_effort_target(torques_clipped)
 
     def _get_observations(self) -> dict:
         self._previous_actions = self._actions.clone()
@@ -257,6 +325,32 @@ class Rob6323Go2Env(DirectRLEnv):
         
         # Part 4: Reset raibert quantity
         self.gait_indices[env_ids] = 0
+        
+        # =============================================================================
+        # BONUS TASK: Randomize Actuator Friction Parameters
+        # =============================================================================
+        # At the start of each episode, we sample new friction coefficients from
+        # uniform distributions. This domain randomization helps the policy learn
+        # to be robust to varying actuator dynamics, which is critical for successful
+        # sim-to-real transfer.
+        #
+        # Randomization ranges (as specified in the task):
+        #   μ_v^ε ~ U(0.0, 0.3)  - Viscous friction coefficient
+        #   F_s^ε ~ U(0.0, 2.5)  - Static friction (stiction) coefficient
+        #
+        # Each joint in each environment gets independently sampled coefficients,
+        # creating diverse training conditions across the parallel environments.
+        # =============================================================================
+        
+        # Sample viscous friction coefficients: μ_v^ε ~ U(0.0, 0.3)
+        self.friction_viscous[env_ids] = torch.rand(
+            len(env_ids), 12, device=self.device
+        ) * (self.cfg.friction_viscous_max - self.cfg.friction_viscous_min) + self.cfg.friction_viscous_min
+        
+        # Sample static friction coefficients: F_s^ε ~ U(0.0, 2.5)
+        self.friction_static[env_ids] = torch.rand(
+            len(env_ids), 12, device=self.device
+        ) * (self.cfg.friction_static_max - self.cfg.friction_static_min) + self.cfg.friction_static_min
         
         # Sample new commands
         self._commands[env_ids] = torch.zeros_like(self._commands[env_ids]).uniform_(-1.0, 1.0)
