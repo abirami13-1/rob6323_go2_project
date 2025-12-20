@@ -58,14 +58,20 @@ class Rob6323Go2Env(DirectRLEnv):
         # Desired joint positions (for PD controller)
         self.desired_joint_pos = torch.zeros(self.num_envs, 12, device=self.device)
 
-        # Logging - Updated to include new rewards
+        # Logging - Updated to include all new rewards (Parts 1, 4, 5, 6)
         self._episode_sums = {
             key: torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
             for key in [
                 "track_lin_vel_xy_exp",
                 "track_ang_vel_z_exp",
                 "rew_action_rate",  # Part 1
-                "raibert_heuristic"  # Part 4
+                "raibert_heuristic",  # Part 4
+                "orient",  # Part 5
+                "lin_vel_z",  # Part 5
+                "dof_vel",  # Part 5
+                "ang_vel_xy",  # Part 5
+                "feet_clearance",  # Part 6
+                "tracking_contacts_shaped_force"  # Part 6
             ]
         }
         
@@ -79,7 +85,7 @@ class Rob6323Go2Env(DirectRLEnv):
             id_list, _ = self.robot.find_bodies(name)
             self._feet_ids.append(id_list[0])
         
-        # Part 4: Get feet indices in the CONTACT SENSOR (for forces)
+        # Part 6: Get feet indices in the CONTACT SENSOR (for forces)
         self._feet_ids_sensor = []
         for name in foot_names:
             id_list, _ = self._contact_sensor.find_bodies(name)
@@ -184,11 +190,34 @@ class Rob6323Go2Env(DirectRLEnv):
         # Part 4: Raibert heuristic reward
         rew_raibert_heuristic = self._reward_raibert_heuristic()
         
+        # Part 5: Orientation reward - penalize non-vertical orientation
+        # We want gravity to only project onto Z, so penalize X and Y components
+        rew_orient = torch.sum(torch.square(self.robot.data.projected_gravity_b[:, :2]), dim=1)
+        
+        # Part 5: Vertical velocity reward - penalize z-component of base linear velocity
+        rew_lin_vel_z = torch.square(self.robot.data.root_lin_vel_b[:, 2])
+        
+        # Part 5: Joint velocity reward - penalize high joint velocities
+        rew_dof_vel = torch.sum(torch.square(self.robot.data.joint_vel), dim=1)
+        
+        # Part 5: Angular velocity reward - penalize roll/pitch (XY components)
+        rew_ang_vel_xy = torch.sum(torch.square(self.robot.data.root_ang_vel_b[:, :2]), dim=1)
+        
+        # Part 6: Feet clearance and contact force rewards
+        rew_feet_clearance = self._reward_feet_clearance()
+        rew_tracking_contacts_shaped_force = self._reward_tracking_contacts_shaped_force()
+        
         rewards = {
             "track_lin_vel_xy_exp": lin_vel_error_mapped * self.cfg.lin_vel_reward_scale,
             "track_ang_vel_z_exp": yaw_rate_error_mapped * self.cfg.yaw_rate_reward_scale,
             "rew_action_rate": rew_action_rate * self.cfg.action_rate_reward_scale,
             "raibert_heuristic": rew_raibert_heuristic * self.cfg.raibert_heuristic_reward_scale,
+            "orient": rew_orient * self.cfg.orient_reward_scale,
+            "lin_vel_z": rew_lin_vel_z * self.cfg.lin_vel_z_reward_scale,
+            "dof_vel": rew_dof_vel * self.cfg.dof_vel_reward_scale,
+            "ang_vel_xy": rew_ang_vel_xy * self.cfg.ang_vel_xy_reward_scale,
+            "feet_clearance": rew_feet_clearance * self.cfg.feet_clearance_reward_scale,
+            "tracking_contacts_shaped_force": rew_tracking_contacts_shaped_force * self.cfg.tracking_contacts_shaped_force_reward_scale,
         }
         reward = torch.sum(torch.stack(list(rewards.values())), dim=0)
         
@@ -365,6 +394,65 @@ class Rob6323Go2Env(DirectRLEnv):
 
         reward = torch.sum(torch.square(err_raibert_heuristic), dim=(1, 2))
 
+        return reward
+
+    # Part 6: Feet clearance reward
+    def _reward_feet_clearance(self):
+        """
+        Penalize feet not lifting high enough during swing phase.
+        Adapted from IsaacGymEnvs implementation.
+        """
+        # Get foot heights (z-coordinate in world frame)
+        foot_heights = self.foot_positions_w[:, :, 2]
+        
+        # Target clearance height during swing
+        target_height = 0.04  # 4cm clearance
+        
+        # During swing phase (foot_indices > 0.5), penalize if foot is too low
+        # foot_indices ranges from 0 (stance) to 1 (end of swing)
+        swing_mask = self.foot_indices > 0.5
+        
+        # Calculate error: only penalize when in swing and below target height
+        clearance_error = torch.where(
+            swing_mask,
+            torch.clamp(target_height - foot_heights, min=0.0),
+            torch.zeros_like(foot_heights)
+        )
+        
+        # Sum across all feet
+        reward = torch.sum(torch.square(clearance_error), dim=1)
+        
+        return reward
+
+    # Part 6: Contact force tracking reward
+    def _reward_tracking_contacts_shaped_force(self):
+        """
+        Reward feet making contact during stance phase.
+        Adapted from IsaacGymEnvs implementation.
+        """
+        # Get contact forces for feet using sensor indices
+        foot_forces = self._contact_sensor.data.net_forces_w[:, self._feet_ids_sensor, :]
+        
+        # Calculate force magnitudes (norm of force vector)
+        foot_force_magnitudes = torch.norm(foot_forces, dim=2)
+        
+        # During stance phase (foot_indices < 0.5), reward high contact forces
+        # During swing phase (foot_indices > 0.5), penalize contact forces
+        stance_mask = self.foot_indices < 0.5
+        
+        # Normalize forces (typical stance force ~10-20N per foot)
+        normalized_forces = foot_force_magnitudes / 20.0
+        
+        # Calculate reward: positive during stance, negative during swing
+        contact_reward = torch.where(
+            stance_mask,
+            torch.clamp(normalized_forces, max=1.0),  # Reward stance contact (capped at 1.0)
+            -normalized_forces  # Penalize swing contact
+        )
+        
+        # Sum across all feet
+        reward = torch.sum(contact_reward, dim=1)
+        
         return reward
 
     def _set_debug_vis_impl(self, debug_vis: bool):

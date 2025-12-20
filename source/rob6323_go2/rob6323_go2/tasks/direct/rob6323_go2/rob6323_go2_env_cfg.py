@@ -101,5 +101,11 @@ class Rob6323Go2EnvCfg(DirectRLEnvCfg):
     yaw_rate_reward_scale = 0.5
     action_rate_reward_scale = -0.1  # Part 1: Action rate penalty
     raibert_heuristic_reward_scale = -10.0  # Part 4: Raibert heuristic
-    feet_clearance_reward_scale = -30.0  # Part 4: Foot clearance
-    tracking_contacts_shaped_force_reward_scale = 4.0  # Part 4: Contact forces
+    feet_clearance_reward_scale = -30.0  # Part 4 & 6: Foot clearance
+    tracking_contacts_shaped_force_reward_scale = 4.0  # Part 4 & 6: Contact forces
+    
+    # Part 5: Additional reward scales
+    orient_reward_scale = -5.0  # Penalize non-flat body orientation
+    lin_vel_z_reward_scale = -0.02  # Penalize vertical velocity
+    dof_vel_reward_scale = -0.0001  # Penalize high joint velocities
+    ang_vel_xy_reward_scale = -0.001  # Penalize body rolling and pitching
